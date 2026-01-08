@@ -1,0 +1,966 @@
+"""Zen Agent CLI - Friendly interactive interface"""
+
+import asyncio
+import os
+import time
+from pathlib import Path
+from typing import Optional
+import yaml
+
+# Set boto3 timeouts via environment variables
+os.environ.setdefault('AWS_DEFAULT_READ_TIMEOUT', '300')  # 5 minutes
+os.environ.setdefault('AWS_DEFAULT_CONNECT_TIMEOUT', '60')  # 1 minute
+
+from prompt_toolkit import PromptSession
+from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
+from prompt_toolkit.history import InMemoryHistory
+from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.styles import Style
+
+from strands import Agent
+from strands.models import BedrockModel
+from strands.session.file_session_manager import FileSessionManager
+
+from src.hooks.context_optimizer import ContextOptimizerHook
+from src.hooks.smart_context_optimizer import SmartContextOptimizerHook
+from src.fallback_model import FallbackModel
+from src.context_tracker import ContextTracker
+from src.tools.file_tools import read_file, write_file, edit_file, list_directory
+from src.tools.bash_tool import bash
+from src.tools.skill_tools import get_skill, initialize_skills
+from src.tools.ripgrep_tool import ripgrep_search, ripgrep_files
+from src.tools.vgrep_tool import semantic_search
+
+
+# Global debug mode flag
+DEBUG_MODE = True
+
+
+# ANSI Colors
+class Colors:
+    RESET = "\033[0m"
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    RED = "\033[31m"
+    GREEN = "\033[32m"
+    YELLOW = "\033[33m"
+    BLUE = "\033[34m"
+    CYAN = "\033[36m"
+    BRIGHT_CYAN = "\033[96m"
+    BRIGHT_YELLOW = "\033[93m"
+    BRIGHT_BLUE = "\033[94m"
+
+
+def print_banner():
+    """Print welcome banner"""
+    print()
+    print(f"{Colors.BOLD}{Colors.BRIGHT_CYAN}╔══════════════════════════════════════════════════════════╗{Colors.RESET}")
+    print(f"{Colors.BOLD}{Colors.BRIGHT_CYAN}║{Colors.RESET}  {Colors.BOLD}🔬 Zen Agent - AI Coding & Deep Research{Colors.RESET}                {Colors.BOLD}{Colors.BRIGHT_CYAN}║{Colors.RESET}")
+    print(f"{Colors.BOLD}{Colors.BRIGHT_CYAN}╚══════════════════════════════════════════════════════════╝{Colors.RESET}")
+    print()
+
+
+def print_help():
+    """Print help information"""
+    print(f"""
+{Colors.BOLD}{Colors.BRIGHT_YELLOW}Available Commands:{Colors.RESET}
+  {Colors.GREEN}/help{Colors.RESET}      - Show this help message
+  {Colors.GREEN}/new{Colors.RESET}       - Create new session
+  {Colors.GREEN}/clear{Colors.RESET}     - Clear conversation history
+  {Colors.GREEN}/stats{Colors.RESET}     - Show session statistics
+  {Colors.GREEN}/load{Colors.RESET}      - Load a previous session
+  {Colors.GREEN}/sessions{Colors.RESET}  - List all sessions
+  {Colors.GREEN}/lsp{Colors.RESET}       - Show LSP code structure info (/lsp load to add to context)
+  {Colors.GREEN}/save{Colors.RESET}      - Save current session
+  {Colors.GREEN}/model{Colors.RESET}     - Switch model (sonnet4, sonnet4.5, haiku4.5)
+  {Colors.GREEN}/compact{Colors.RESET}   - Manually compact conversation history
+  {Colors.GREEN}/context-snapshot{Colors.RESET} - Save current context to context_<sessionid>.json
+  {Colors.GREEN}/optimizer{Colors.RESET} - Show/switch context optimizer (smart, summarization)
+  {Colors.GREEN}/nag{Colors.RESET}       - Set verbosity level (low, normal, high)
+  {Colors.GREEN}/exit{Colors.RESET}      - Exit program
+
+{Colors.BOLD}{Colors.BRIGHT_YELLOW}Keyboard Shortcuts:{Colors.RESET}
+  {Colors.CYAN}Ctrl+C{Colors.RESET}     - Interrupt current response (stays in agent)
+  {Colors.CYAN}Ctrl+U{Colors.RESET}     - Clear current input
+  {Colors.CYAN}Ctrl+L{Colors.RESET}     - Clear screen
+  {Colors.CYAN}Ctrl+J{Colors.RESET}     - Insert newline
+  {Colors.CYAN}↑/↓{Colors.RESET}        - Browse history
+
+{Colors.BOLD}{Colors.BRIGHT_YELLOW}Usage:{Colors.RESET}
+  - Ask coding questions or request deep research
+  - Agent has access to file operations, bash, and specialized skills
+  - Context is automatically optimized for long conversations
+""")
+
+
+def load_config(config_path: Path) -> dict:
+    """Load configuration from YAML"""
+    if not config_path.exists():
+        raise FileNotFoundError(f"Config not found: {config_path}")
+    
+    with open(config_path) as f:
+        return yaml.safe_load(f)
+
+
+async def create_agent(config: dict, workspace_dir: Path) -> Agent:
+    """Create and configure Research Agent"""
+    
+    # Initialize model with fallback
+    model_config = config['model']
+    model = FallbackModel(
+        primary_config=model_config,
+        fallback_config=model_config.get('fallback')
+    )
+    
+    # Create unified session ID for all components
+    session_id = str(int(time.time() * 1000))
+    
+    # Initialize session manager
+    session_manager = None
+    if config['session'].get('enabled'):
+        session_manager = FileSessionManager(
+            session_id=session_id,
+            storage_dir=str(workspace_dir / ".sessions")
+        )
+        print(f"{Colors.GREEN}✅ File session manager enabled{Colors.RESET}")
+    
+    # Initialize tools
+    tools = []
+    
+    # Search tool selection (vgrep or ripgrep, not both)
+    search_mode = config['tools'].get('search_mode', 'vgrep')  # Default to vgrep
+    
+    # Check if vgrep is available
+    if search_mode == 'vgrep':
+        import shutil
+        if not shutil.which('vgrep'):
+            print(f"{Colors.YELLOW}⚠️  vgrep not found, falling back to ripgrep{Colors.RESET}")
+            search_mode = 'ripgrep'
+    
+    search_tool_guidance = ""
+    
+    if search_mode == 'vgrep':
+        tools.append(semantic_search)
+        print(f"{Colors.GREEN}✅ Loaded vgrep semantic search tool{Colors.RESET}")
+        search_tool_guidance = """#### Semantic Search with vgrep
+
+Use vgrep for **fuzzy semantic search** with relevance scoring (falls back to ripgrep if unavailable):
+
+**When to use `semantic_search()`:**
+- Finding files by name: "ReminderSettings.js", "config.yaml"
+- Finding code by concept: "error handling", "database connection"
+- Fuzzy matching: Finds similar names and related content
+- Cross-file search: Searches entire workspace with relevance scores
+- Returns file:line-range format with percentage scores
+
+**Examples:**
+```
+User: "Find ReminderSettings file"
+→ Use: semantic_search("ReminderSettings.js")
+
+User: "Find error handling code"
+→ Use: semantic_search("error handling")
+
+User: "Search for database connection logic"
+→ Use: semantic_search("database connection", workspace_dir="src/")
+```
+
+**Output Format:**
+```
+filename.ext:line-range
+  text (score%)
+  <snippet preview>
+```
+
+**Vgrep output format:**
+- File path and line range (e.g., "ReminderSettings.js:181-200")
+- Match type (text, code, etc.)
+- Relevance score (e.g., "50.3%")
+- Context preview
+
+**Fallback behavior:**
+- If vgrep not installed, automatically uses ripgrep
+- Seamless fallback, no user intervention needed"""
+    else:  # ripgrep mode
+        tools.extend([ripgrep_search, ripgrep_files])
+        print(f"{Colors.GREEN}✅ Loaded ripgrep search tools{Colors.RESET}")
+        search_tool_guidance = r"""#### Fast Text Search with ripgrep
+
+Use ripgrep for **exact pattern matching** - extremely fast for finding specific text:
+
+**When to use `ripgrep_search()`:**
+- Exact text: "TODO", "FIXME", "XXX", "HACK"
+- Imports/dependencies: "import pandas", "require('express')"
+- Configuration: "API_KEY", "DATABASE_URL", "SECRET"
+- Function calls: "\.execute\(", "\.query\("
+- Error messages: Specific error strings
+- Regex patterns: Complex text patterns
+
+**When to use `ripgrep_files()`:**
+- Find files by name: "config", "test_", "README"
+- Locate specific file types: "*.yaml", "*.json"
+- File pattern matching: "test_.*\.py"
+
+**IMPORTANT - Avoid Redundant Searches:**
+- **DO NOT** run bash grep/find after using ripgrep tools
+- Ripgrep results are complete and comprehensive
+- Running additional searches wastes time and tokens
+- Trust ripgrep output - it's already thorough
+
+**Examples:**
+```
+User: "Find all TODO comments"
+→ Use: ripgrep_search("TODO")
+→ DO NOT follow with: bash("grep -r TODO .")
+
+User: "Where do we import requests?"
+→ Use: ripgrep_search("import.*requests", file_type="py")
+→ DO NOT follow with: bash("find . -name '*.py' -exec grep 'import requests' {} +")
+
+User: "Find all test files"
+→ Use: ripgrep_files("test_", file_type="py")
+→ DO NOT follow with: bash("find . -name 'test_*.py'")
+
+User: "Search for API_KEY in config files"
+→ Use: ripgrep_search("API_KEY", path="config/", case_sensitive=True)
+→ DO NOT follow with additional grep commands
+```"""
+    
+    if config['tools'].get('enable_file_tools'):
+        tools.extend([read_file, write_file, edit_file, list_directory])
+        print(f"{Colors.GREEN}✅ Loaded file tools{Colors.RESET}")
+    
+    if config['tools'].get('enable_bash'):
+        tools.append(bash)
+        print(f"{Colors.GREEN}✅ Loaded bash tool{Colors.RESET}")
+    
+    # Initialize skills
+    skill_loader = None
+    if config['skills'].get('enabled'):
+        skills_dir = Path(config['skills']['skills_dir'])
+        if skills_dir.exists():
+            skill_loader = initialize_skills(str(skills_dir))
+            tools.append(get_skill)
+            print(f"{Colors.GREEN}✅ Loaded skill tool{Colors.RESET}")
+    
+    # Load system prompt
+    prompt_path = Path(config['agent']['system_prompt_path'])
+    if not prompt_path.is_absolute():
+        prompt_path = Path(__file__).parent / "config" / prompt_path
+    
+    system_prompt = prompt_path.read_text(encoding="utf-8")
+    
+    # Inject skills metadata
+    if skill_loader:
+        metadata = skill_loader.get_metadata_prompt()
+        system_prompt = system_prompt.replace("{SKILLS_METADATA}", metadata)
+    else:
+        system_prompt = system_prompt.replace("{SKILLS_METADATA}", "")
+    
+    # Inject search tool guidance
+    system_prompt = system_prompt.replace("{SEARCH_TOOL_GUIDANCE}", search_tool_guidance)
+    
+    # Add workspace context
+    system_prompt += f"\n\n## Current Workspace\nWorking directory: `{workspace_dir.absolute()}`"
+    
+    # Prepare hooks
+    hooks = []
+    
+    # Choose context optimizer based on configuration
+    optimizer_type = config['context'].get('optimizer_type', 'summarization')
+    
+    if optimizer_type == 'smart' and config['context'].get('smart_optimization_enabled'):
+        context_hook = SmartContextOptimizerHook(
+            max_tokens=config['context'].get('max_tokens', 80000),
+            optimization_enabled=True,
+            workspace_dir=workspace_dir,
+            session_id=session_id  # Use unified session ID
+        )
+        hooks.append(context_hook)
+        print(f"{Colors.GREEN}✅ Smart context optimization enabled{Colors.RESET}")
+        
+    elif optimizer_type == 'summarization' and config['context'].get('summarization_enabled'):
+        context_hook = ContextOptimizerHook(
+            max_tokens=config['context'].get('max_tokens', 80000),
+            summarization_model_config=config['context'].get('summarization_model'),
+            session_manager=session_manager,
+            workspace_dir=workspace_dir,
+            session_id=session_id  # Use unified session ID
+        )
+        hooks.append(context_hook)
+        print(f"{Colors.GREEN}✅ Context summarization enabled{Colors.RESET}")
+    
+    # Print unified session ID once
+    print(f"{Colors.CYAN}📁 Session ID: {session_id}{Colors.RESET}")
+    
+    # Create agent with Strands 1.0+ API
+    agent = Agent(
+        model=model,
+        tools=tools,
+        system_prompt=system_prompt,
+        hooks=hooks,
+        session_manager=session_manager
+    )
+    
+    # Ensure agent starts with empty context for new sessions
+    agent.messages.clear()
+    
+    print()
+    return agent
+
+
+def clean_orphaned_tool_calls(messages: list) -> list:
+    """Remove orphaned toolUse and toolResult blocks to maintain proper pairing"""
+    if not messages:
+        return messages
+    
+    # Collect all toolUse IDs and toolResult IDs
+    tool_use_ids = set()
+    tool_result_ids = set()
+    
+    for msg in messages:
+        content = msg.get("content", [])
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict):
+                    if "toolUse" in block:
+                        tool_use_ids.add(block["toolUse"]["toolUseId"])
+                    elif "toolResult" in block:
+                        tool_result_ids.add(block["toolResult"]["toolUseId"])
+    
+    # Find properly paired tool calls
+    paired_ids = tool_use_ids & tool_result_ids
+    
+    cleaned_messages = []
+    
+    for msg in messages:
+        content = msg.get("content", [])
+        if isinstance(content, list):
+            cleaned_content = []
+            for block in content:
+                if isinstance(block, dict):
+                    if "toolUse" in block:
+                        tool_use_id = block["toolUse"]["toolUseId"]
+                        if tool_use_id in paired_ids:
+                            cleaned_content.append(block)
+                    elif "toolResult" in block:
+                        tool_use_id = block["toolResult"]["toolUseId"]
+                        if tool_use_id in paired_ids:
+                            cleaned_content.append(block)
+                    else:
+                        cleaned_content.append(block)
+                else:
+                    cleaned_content.append(block)
+            
+            # Keep message if it has content after cleaning
+            if cleaned_content:
+                cleaned_msg = msg.copy()
+                cleaned_msg["content"] = cleaned_content
+                cleaned_messages.append(cleaned_msg)
+        else:
+            cleaned_messages.append(msg)
+    
+    return cleaned_messages
+
+
+async def run_interactive(agent: Agent, workspace_dir: Path, config: dict):
+    """Run interactive session"""
+    
+    # Initialize context tracker and verbosity level
+    context_tracker = ContextTracker()
+    verbosity_level = "high"  # Default: high verbosity
+    
+    # Setup prompt_toolkit
+    kb = KeyBindings()
+    
+    @kb.add("c-u")
+    def _(event):
+        event.current_buffer.reset()
+    
+    @kb.add("c-l")
+    def _(event):
+        event.app.renderer.clear()
+    
+    @kb.add("c-j")
+    def _(event):
+        event.current_buffer.insert_text("\n")
+    
+    session = PromptSession(
+        history=InMemoryHistory(),
+        auto_suggest=AutoSuggestFromHistory(),
+        key_bindings=kb,
+        style=Style.from_dict({"prompt": "#00ff00 bold"})
+    )
+    
+    print(f"{Colors.DIM}Type /help for commands, /exit to quit{Colors.RESET}\n")
+    
+    while True:
+        try:
+            user_input = await session.prompt_async(
+                [("class:prompt", "You: ")],
+                multiline=False
+            )
+            
+            if not user_input.strip():
+                continue
+            
+            # Handle commands
+            if user_input.startswith("/"):
+                cmd = user_input.lower().strip()
+                
+                if cmd in ["/exit", "/quit", "/q"]:
+                    print(f"\n{Colors.CYAN}👋 Goodbye!{Colors.RESET}\n")
+                    break
+                
+                elif cmd == "/help":
+                    print_help()
+                    continue
+                
+                elif cmd.startswith("/optimizer"):
+                    parts = cmd.split()
+                    if len(parts) == 1:
+                        # Show current optimizer
+                        current_optimizer = config['context'].get('optimizer_type', 'summarization')
+                        print(f"\n{Colors.BRIGHT_CYAN}Current optimizer:{Colors.RESET} {current_optimizer}")
+                        print(f"{Colors.BRIGHT_CYAN}Available optimizers:{Colors.RESET}")
+                        print(f"  {Colors.GREEN}smart{Colors.RESET}        - Selective content trimming based on message type")
+                        print(f"  {Colors.YELLOW}summarization{Colors.RESET} - Full message summarization")
+                        print()
+                    elif len(parts) == 2 and parts[1] in ["smart", "summarization"]:
+                        new_optimizer = parts[1]
+                        current_optimizer = config['context'].get('optimizer_type', 'summarization')
+                        
+                        if new_optimizer == current_optimizer:
+                            print(f"{Colors.YELLOW}Already using {new_optimizer} optimizer{Colors.RESET}\n")
+                        else:
+                            print(f"{Colors.YELLOW}Note: Optimizer change requires restart to take effect{Colors.RESET}")
+                            print(f"Update config.yaml: context.optimizer_type = '{new_optimizer}'")
+                            print(f"Then restart the agent\n")
+                            
+                            # Update config in memory for reference
+                            config['context']['optimizer_type'] = new_optimizer
+                    else:
+                        print(f"{Colors.RED}Usage: /optimizer [smart|summarization]{Colors.RESET}\n")
+                    continue
+                
+                elif cmd.startswith("/nag"):
+                    parts = cmd.split()
+                    if len(parts) == 1:
+                        print(f"\n{Colors.BRIGHT_CYAN}Current verbosity level:{Colors.RESET} {verbosity_level}")
+                        print(f"{Colors.BRIGHT_CYAN}Available levels:{Colors.RESET}")
+                        print(f"  {Colors.GREEN}high{Colors.RESET}   - Full verbosity (current behavior)")
+                        print(f"  {Colors.YELLOW}normal{Colors.RESET} - Moderate verbosity, concise conclusions")
+                        print(f"  {Colors.RED}low{Colors.RESET}    - Minimal verbosity, brief responses only")
+                        print()
+                    elif len(parts) == 2 and parts[1] in ["low", "normal", "high"]:
+                        verbosity_level = parts[1]
+                        
+                        # Update system prompt based on verbosity level
+                        verbosity_instructions = {
+                            "low": "\n\nVERBOSITY: LOW - Be extremely concise. Provide minimal explanations, very brief conclusions, and create no documentation unless explicitly requested.",
+                            "normal": "\n\nVERBOSITY: NORMAL - Be moderately verbose. Provide clear but concise explanations and brief conclusions.",
+                            "high": ""  # No additional instruction, use default behavior
+                        }
+                        
+                        # Add verbosity instruction to system prompt
+                        if hasattr(agent, 'system_prompt'):
+                            base_prompt = agent.system_prompt.split('\n\nVERBOSITY:')[0]  # Remove existing verbosity instruction
+                            agent.system_prompt = base_prompt + verbosity_instructions[verbosity_level]
+                        
+                        level_colors = {"low": Colors.RED, "normal": Colors.YELLOW, "high": Colors.GREEN}
+                        print(f"{Colors.GREEN}✓ Verbosity set to: {level_colors[verbosity_level]}{verbosity_level}{Colors.RESET}\n")
+                    else:
+                        print(f"{Colors.RED}Usage: /nag [low|normal|high]{Colors.RESET}\n")
+                    continue
+                
+                elif cmd == "/context-snapshot":
+                    # Save current context snapshot
+                    try:
+                        # Get current session ID from optimizer hook
+                        current_session_id = None
+                        for hook in getattr(agent.hooks, '_hooks', []):
+                            if hasattr(hook, 'current_session_id'):
+                                current_session_id = hook.current_session_id
+                                break
+                        
+                        # Also check callbacks
+                        if not current_session_id and hasattr(agent, 'hooks') and hasattr(agent.hooks, '_callbacks'):
+                            for event_type, callbacks in agent.hooks._callbacks.items():
+                                for callback in callbacks:
+                                    if hasattr(callback, '__self__') and hasattr(callback.__self__, 'current_session_id'):
+                                        current_session_id = callback.__self__.current_session_id
+                                        break
+                                if current_session_id:
+                                    break
+                        
+                        if not current_session_id:
+                            current_session_id = str(int(time.time() * 1000))
+                        
+                        # Create context snapshot
+                        context_data = {
+                            "session_id": current_session_id,
+                            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            "context_snapshot": agent.messages,
+                            "message_count": len(agent.messages),
+                            "snapshot_type": "manual"
+                        }
+                        
+                        # Save to context snapshot file
+                        sessions_dir = workspace_dir / ".sessions"
+                        sessions_dir.mkdir(exist_ok=True)
+                        context_file = sessions_dir / f"context_{current_session_id}.json"
+                        
+                        import json
+                        with open(context_file, 'w', encoding='utf-8') as f:
+                            json.dump(context_data, f, indent=2, ensure_ascii=False)
+                        
+                        print(f"{Colors.GREEN}✓ Context snapshot saved: {context_file}{Colors.RESET}\n")
+                        
+                    except Exception as e:
+                        print(f"{Colors.RED}Error saving context snapshot: {e}{Colors.RESET}\n")
+                    continue
+                
+                elif cmd == "/new":
+                    # Create new session
+                    global DEBUG_MODE
+                    
+                    agent.messages.clear()
+                    
+                    # Generate new session ID
+                    new_session_id = str(int(time.time() * 1000))
+                    
+                    # Update optimizer hook to use new session ID - try multiple approaches
+                    updated_hooks = 0
+                    
+                    # Method 1: Direct hooks list
+                    for hook in getattr(agent.hooks, '_hooks', []):
+                        if hasattr(hook, 'current_session_id'):
+                            hook.current_session_id = new_session_id
+                            updated_hooks += 1
+                            if DEBUG_MODE:
+                                print(f"🔄 Updated hook {type(hook).__name__} to session {new_session_id}")
+                    
+                    # Method 2: Callbacks in registry
+                    if hasattr(agent, 'hooks') and hasattr(agent.hooks, '_callbacks'):
+                        for event_type, callbacks in agent.hooks._callbacks.items():
+                            for callback in callbacks:
+                                if hasattr(callback, '__self__') and hasattr(callback.__self__, 'current_session_id'):
+                                    callback.__self__.current_session_id = new_session_id
+                                    updated_hooks += 1
+                                    if DEBUG_MODE:
+                                        print(f"🔄 Updated callback {type(callback.__self__).__name__} to session {new_session_id}")
+                    
+                    # Method 3: Check if hooks are stored as attributes
+                    for attr_name in dir(agent):
+                        attr = getattr(agent, attr_name, None)
+                        if attr and hasattr(attr, 'current_session_id'):
+                            attr.current_session_id = new_session_id
+                            updated_hooks += 1
+                            if DEBUG_MODE:
+                                print(f"🔄 Updated attribute {attr_name} to session {new_session_id}")
+                    
+                    if DEBUG_MODE:
+                        print(f"🔄 Updated {updated_hooks} hooks with new session ID")
+                    
+                    # Create new FileSessionManager instance
+                    if hasattr(agent, 'session_manager') and agent.session_manager:
+                        new_session_manager = FileSessionManager(
+                            session_id=new_session_id,
+                            storage_dir=str(workspace_dir / ".sessions")
+                        )
+                        agent.session_manager = new_session_manager
+                        
+                        # Save initial empty session
+                        try:
+                            agent.session_manager.save_session(agent.messages)
+                        except Exception as e:
+                            print(f"{Colors.YELLOW}Warning: Could not save initial session: {e}{Colors.RESET}")
+                    
+                    # Also create the enhanced session file
+                    sessions_dir = workspace_dir / ".sessions"
+                    sessions_dir.mkdir(exist_ok=True)
+                    
+                    session_data = {
+                        "session_id": new_session_id,
+                        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "messages": [],
+                        "total_messages": 0,
+                        "total_tokens": 0
+                    }
+                    
+                    session_file = sessions_dir / f"session_{new_session_id}.json"
+                    try:
+                        import json
+                        with open(session_file, 'w', encoding='utf-8') as f:
+                            json.dump(session_data, f, indent=2, ensure_ascii=False)
+                    except Exception as e:
+                        print(f"{Colors.YELLOW}Warning: Could not create session file: {e}{Colors.RESET}")
+                    
+                    print(f"{Colors.GREEN}✓ New session created: {new_session_id}{Colors.RESET}\n")
+                    continue
+                
+                elif cmd == "/clear":
+                    agent.messages.clear()
+                    print(f"{Colors.YELLOW}✓ Conversation history cleared{Colors.RESET}\n")
+                    continue
+                
+                elif cmd == "/stats":
+                    # Show session statistics
+                    print(f"{Colors.CYAN}Session Statistics:{Colors.RESET}")
+                    print(f"  Messages: {len(agent.messages)}")
+                    
+                    # Token count
+                    total_tokens = context_tracker.count_messages_tokens(agent.messages)
+                    print(f"  Tokens: {total_tokens:,}")
+                    
+                    # Context optimization stats
+                    if hasattr(agent, 'hooks'):
+                        for hook in getattr(agent.hooks, '_hooks', []):
+                            if hasattr(hook, 'stats'):
+                                stats = hook.stats
+                                print(f"  Summarizations: {stats.get('summarization_count', 0)}")
+                                print(f"  Max tokens: {stats.get('max_tokens', 'N/A'):,}")
+                    print()
+                    continue
+                
+                elif cmd == "/sessions":
+                    # List available sessions with enhanced info
+                    sessions_dir = workspace_dir / ".sessions"
+                    if sessions_dir.exists():
+                        session_files = list(sessions_dir.glob("session_*.json"))
+                        
+                        if session_files:
+                            print(f"{Colors.CYAN}Available Sessions:{Colors.RESET}")
+                            for session_file in sorted(session_files):
+                                session_id = session_file.stem.replace("session_", "")
+                                
+                                try:
+                                    import json
+                                    with open(session_file, 'r') as f:
+                                        session_data = json.load(f)
+                                    
+                                    timestamp = session_data.get('timestamp', 'Unknown')
+                                    message_count = session_data.get('total_messages', len(session_data.get('messages', [])))
+                                    total_tokens = session_data.get('total_tokens', 0)
+                                    
+                                    # Count message types if available
+                                    messages = session_data.get('messages', [])
+                                    type_counts = {}
+                                    for msg in messages:
+                                        msg_type = msg.get('type', 'unknown')
+                                        type_counts[msg_type] = type_counts.get(msg_type, 0) + 1
+                                    
+                                    type_info = ", ".join([f"{t}:{c}" for t, c in type_counts.items()]) if type_counts else ""
+                                    
+                                    print(f"  {session_id} - {timestamp}")
+                                    print(f"    {message_count} messages, {total_tokens:,} tokens")
+                                    if type_info:
+                                        print(f"    Types: {type_info}")
+                                except Exception:
+                                    print(f"  {session_id} - (corrupted)")
+                        else:
+                            print(f"{Colors.YELLOW}No sessions found{Colors.RESET}")
+                    else:
+                        print(f"{Colors.YELLOW}Sessions directory not found{Colors.RESET}")
+                    print()
+                    continue
+                
+                elif cmd.startswith("/load"):
+                    parts = cmd.split()
+                    if len(parts) != 2:
+                        print(f"{Colors.RED}Usage: /load <session_id>{Colors.RESET}\n")
+                        continue
+                    
+                    session_id = parts[1]
+                    
+                    # Try to load from old session JSON files
+                    session_file = workspace_dir / ".sessions" / f"session_{session_id}.json"
+                    
+                    try:
+                        if session_file.exists():
+                            import json
+                            with open(session_file, 'r') as f:
+                                session_data = json.load(f)
+                            
+                            # Extract messages from old session format
+                            messages = session_data.get('messages', [])
+                            if messages:
+                                agent.messages[:] = messages
+                                print(f"{Colors.GREEN}Session loaded: {session_id} ({len(messages)} messages){Colors.RESET}\n")
+                            else:
+                                print(f"{Colors.YELLOW}Session {session_id} has no messages{Colors.RESET}\n")
+                        else:
+                            print(f"{Colors.RED}Session file not found: {session_file}{Colors.RESET}\n")
+                            
+                    except Exception as e:
+                        print(f"{Colors.RED}Error loading session {session_id}: {e}{Colors.RESET}\n")
+                    continue
+                
+                elif cmd.startswith("/lsp"):
+                    # Refresh workspace structure and show overview
+                    if not hasattr(agent, '_lsp_hook'):
+                        print(f"{Colors.YELLOW}LSP hook not available{Colors.RESET}\n")
+                        continue
+                    
+                    parts = cmd.split()
+                    if len(parts) == 1:
+                        # Refresh all Python files in workspace
+                        print(f"{Colors.CYAN}🔄 Refreshing workspace structure...{Colors.RESET}")
+                        
+                        # Clear cache and re-analyze all Python files
+                        agent._lsp_hook.symbols_cache.clear()
+                        
+                        for py_file in workspace_dir.rglob("*.py"):
+                            rel_path = str(py_file.relative_to(workspace_dir))
+                            agent._lsp_hook._get_file_structure(rel_path)
+                        
+                        # Save updated cache
+                        agent._lsp_hook._save_symbols()
+                        
+                        # Show workspace overview
+                        overview = agent._lsp_hook.get_workspace_overview()
+                        print(f"{Colors.CYAN}{overview}{Colors.RESET}\n")
+                        
+                    elif len(parts) == 2 and parts[1] == "load":
+                        # Load LSP data into conversation context
+                        print(f"{Colors.CYAN}📊 Loading LSP data into context...{Colors.RESET}")
+                        
+                        # Refresh workspace first
+                        agent._lsp_hook.symbols_cache.clear()
+                        for py_file in workspace_dir.rglob("*.py"):
+                            rel_path = str(py_file.relative_to(workspace_dir))
+                            agent._lsp_hook._get_file_structure(rel_path)
+                        agent._lsp_hook._save_symbols()
+                        
+                        # Get comprehensive project structure and sanitize it
+                        overview = agent._lsp_hook.get_workspace_overview()
+                        # Remove markdown headers that might cause content type issues
+                        sanitized_overview = overview.replace('#', '').replace('\n\n', '\n').strip()
+                        
+                        # Add as simple user message with sanitized content
+                        agent.messages.append({
+                            "role": "user", 
+                            "content": f"Project structure: {sanitized_overview}"
+                        })
+                        
+                        print(f"{Colors.GREEN}✓ LSP data loaded into conversation context{Colors.RESET}\n")
+                        
+                    elif len(parts) == 2:
+                        # Refresh and show specific file structure
+                        file_path = parts[1]
+                        print(f"{Colors.CYAN}🔄 Refreshing {file_path}...{Colors.RESET}")
+                        
+                        # Force refresh this file
+                        agent._lsp_hook._refresh_file_structure(file_path)
+                        agent._lsp_hook._save_symbols()
+                        
+                        structure = agent._lsp_hook._get_file_structure(file_path)
+                        if structure:
+                            formatted = agent._lsp_hook._format_structure_context(file_path, structure)
+                            print(f"{Colors.CYAN}{formatted}{Colors.RESET}\n")
+                        else:
+                            print(f"{Colors.YELLOW}No structure found for {file_path}{Colors.RESET}\n")
+                    continue
+                
+                elif cmd.startswith("/model"):
+                    parts = cmd.split()
+                    if len(parts) == 1:
+                        # Show current model and available options
+                        current = agent.model.get_current_model()
+                        print(f"\n{Colors.BRIGHT_CYAN}Current Model:{Colors.RESET} {current}")
+                        print(f"{Colors.BRIGHT_CYAN}Available Models:{Colors.RESET}")
+                        for name, model_id in agent.model.available_models.items():
+                            marker = " (current)" if name == current else ""
+                            print(f"  {name} - {model_id}{marker}")
+                        print()
+                    elif len(parts) == 2:
+                        # Switch model
+                        new_model = parts[1]
+                        if agent.model.switch_model(new_model):
+                            print(f"{Colors.GREEN}Switched to model: {new_model}{Colors.RESET}\n")
+                        else:
+                            print(f"{Colors.RED}Invalid model: {new_model}. Use: sonnet4, sonnet4.5, haiku4.5{Colors.RESET}\n")
+                    else:
+                        print(f"{Colors.RED}Usage: /model [sonnet4|sonnet4.5|haiku4.5]{Colors.RESET}\n")
+                    continue
+                
+                elif cmd.startswith("/compact"):
+                    # Manual context optimization
+                    if not agent.messages:
+                        print(f"{Colors.YELLOW}No messages to compact{Colors.RESET}\n")
+                        continue
+                    
+                    original_count = len(agent.messages)
+                    
+                    # Simple token estimation
+                    import tiktoken
+                    encoding = tiktoken.get_encoding("cl100k_base")
+                    original_tokens = sum(len(encoding.encode(str(msg))) for msg in agent.messages)
+                    
+                    # Find user message indices
+                    user_indices = [i for i, msg in enumerate(agent.messages) if msg.get("role") == "user"]
+                    
+                    if len(user_indices) < 2:
+                        print(f"{Colors.YELLOW}Need at least 2 user messages to compact{Colors.RESET}\n")
+                        continue
+                    
+                    # Keep first user message and last 2 user interactions
+                    new_messages = [agent.messages[user_indices[0]]]  # First user message
+                    recent_start = user_indices[-2] if len(user_indices) >= 2 else user_indices[-1]
+                    
+                    # Create summary of middle section
+                    middle_messages = agent.messages[user_indices[0] + 1:recent_start]
+                    if middle_messages:
+                        summary_parts = []
+                        for msg in middle_messages:
+                            role = msg.get("role", "")
+                            content = msg.get("content", "")
+                            if isinstance(content, list):
+                                text_parts = [block.get("text", "") for block in content if isinstance(block, dict) and "text" in block]
+                                content = " ".join(text_parts)
+                            if content:
+                                summary_parts.append(f"{role.title()}: {str(content)[:200]}...")
+                        
+                        summary = "\n".join(summary_parts) if summary_parts else "No significant activity"
+                        new_messages.append({
+                            "role": "user",
+                            "content": [{"text": f"[Previous Conversation Summary]\n\n{summary}"}]
+                        })
+                    
+                    # Add recent messages
+                    new_messages.extend(agent.messages[recent_start:])
+                    
+                    # Update agent messages
+                    agent.messages[:] = new_messages
+                    
+                    new_count = len(agent.messages)
+                    new_tokens = sum(len(encoding.encode(str(msg))) for msg in agent.messages)
+                    
+                    print(f"{Colors.GREEN}✓ Compacted: {original_count} → {new_count} messages ({original_tokens} → {new_tokens} tokens){Colors.RESET}\n")
+                    continue
+                
+                else:
+                    print(f"{Colors.YELLOW}Unknown command: {cmd}{Colors.RESET}\n")
+                    continue
+            
+            # Process with agent
+            print(f"\n{Colors.BRIGHT_BLUE}🤖 Agent:{Colors.RESET}")
+            
+            try:
+                # Clean up any orphaned tool calls before processing
+                agent.messages = clean_orphaned_tool_calls(agent.messages)
+                
+                # Stream response using Strands 1.0+ API
+                # Note: Context tracking is handled by hooks (BeforeInvocationEvent/AfterInvocationEvent)
+                try:
+                    import asyncio
+                    
+                    buffer = ""  # Accumulate text before printing
+                    last_update = asyncio.get_event_loop().time()
+                    FLUSH_TIMEOUT = 5.0  # 5 seconds timeout to consolidate chunks
+                    
+                    async def flush_buffer():
+                        """Print buffer and clear it"""
+                        nonlocal buffer
+                        if buffer:
+                            print(buffer, end="", flush=True)
+                            buffer = ""
+                    
+                    async for event in agent.stream_async(user_input):
+                        if "data" in event:
+                            current_time = asyncio.get_event_loop().time()
+                            new_chunk = event["data"]
+                            
+                            # Remove overlap between buffer and new chunk
+                            if buffer and new_chunk:
+                                # Find longest suffix of buffer that matches prefix of new_chunk
+                                overlap_len = 0
+                                max_check = min(len(buffer), len(new_chunk))
+                                for i in range(1, max_check + 1):
+                                    if buffer[-i:] == new_chunk[:i]:
+                                        overlap_len = i
+                                
+                                # Remove overlapping part from new chunk
+                                if overlap_len > 0:
+                                    new_chunk = new_chunk[overlap_len:]
+                            
+                            # Add to buffer
+                            buffer += new_chunk
+                            
+                            # Flush if timeout exceeded
+                            if current_time - last_update >= FLUSH_TIMEOUT:
+                                await flush_buffer()
+                                last_update = current_time
+                    
+                    # Flush remaining buffer
+                    await flush_buffer()
+                    
+                except KeyboardInterrupt:
+                    print(f"\n{Colors.YELLOW}⏸️  Response interrupted by user (Ctrl+C){Colors.RESET}\n")
+                    continue
+                
+                print("\n")
+            
+            except KeyboardInterrupt:
+                print(f"\n{Colors.YELLOW}⏸️  Operation interrupted (Ctrl+C){Colors.RESET}\n")
+                continue
+            except Exception as e:
+                print(f"\n{Colors.YELLOW}⚠️  Error: {e}{Colors.RESET}\n")
+        
+        except KeyboardInterrupt:
+            print(f"\n{Colors.CYAN}👋 Goodbye!{Colors.RESET}\n")
+            break
+        
+        except EOFError:
+            break
+
+
+async def main():
+    """Main entry point"""
+    print_banner()
+    
+    # Load config
+    config_path = Path(__file__).parent / "config" / "config.yaml"
+    try:
+        config = load_config(config_path)
+    except Exception as e:
+        print(f"{Colors.YELLOW}⚠️  Error loading config: {e}{Colors.RESET}")
+        return
+    
+    # Setup workspace
+    workspace_dir = Path(config['agent']['workspace_dir'])
+    workspace_dir.mkdir(parents=True, exist_ok=True)
+    
+    # Create agent
+    try:
+        agent = await create_agent(config, workspace_dir)
+    except Exception as e:
+        print(f"{Colors.YELLOW}⚠️  Error creating agent: {e}{Colors.RESET}")
+        return
+    
+    # Run interactive session
+    await run_interactive(agent, workspace_dir, config)
+
+
+def cli_main():
+    """CLI entry point"""
+    import argparse
+    
+    parser = argparse.ArgumentParser(description="Research Agent CLI")
+    parser.add_argument("--debug", action="store_true", help="Enable debug mode")
+    args = parser.parse_args()
+    
+    # Set debug mode globally
+    global DEBUG_MODE
+    DEBUG_MODE = args.debug
+    
+    asyncio.run(main())
+
+
+def run():
+    """Entry point for uv run command"""
+    cli_main()
+
+
+if __name__ == "__main__":
+    cli_main()

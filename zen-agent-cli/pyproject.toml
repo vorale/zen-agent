@@ -1,0 +1,56 @@
+[project]
+name = "zen-agent-cli"
+version = "0.1.0"
+description = "AI coding and deep-research agent built on Strands framework"
+requires-python = ">=3.10"
+dependencies = [
+    "strands-agents>=1.0.0",
+    "strands-agents-tools>=0.1.0",
+    "pyyaml>=6.0",
+    "prompt-toolkit>=3.0.0",
+    "tiktoken>=0.7.0",
+    "httpx>=0.27.0",
+    "ripgrepy>=2.0.0",
+    "rich>=13.0.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "sse-starlette>=2.1.0",
+    "pydantic>=2.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+    "hypothesis>=6.100.0",
+    "pytest-httpx>=0.30.0",
+]
+# Cloud storage backends for session management
+cloud = [
+    "redis>=5.0.0",
+    "boto3>=1.34.0",
+]
+
+[project.scripts]
+zen-agent-cli = "src.cli:run"
+zen-cli = "src.cli:run"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]
+
+# Include resource files (nuwa role, etc.) in the package
+[tool.hatch.build.targets.wheel.force-include]
+"src/resources" = "src/resources"
+
+[tool.hatch.build.targets.sdist.force-include]
+"src/resources" = "src/resources"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+markers = [
+    "integration: marks tests as integration tests (require Docker services)",
+]

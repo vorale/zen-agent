@@ -1,0 +1,19 @@
+{
+    "mcpServers": {
+      // "game_ai_material_manager_tools": {
+      //   "command": "npx",
+      //   "args": [
+      //     "mcp-remote",
+      //     "https://gamematerial13-gateway-xvbkvtubhn.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp",
+      //     "--header",
+      //     "Authorization: Bearer eyJraWQiOiJXU3RJbmh5NTJtbU16ZldhcnVZV1JtUnJCeWVpQk9GaGY2QXJTTHF3ZUZBPSIsImFsZyI6IlJTMjU2In0.eyJzdWIiOiI3MWZ2NmJjMjRta2w2OHRkOGlpYzVzOWNoNyIsInRva2VuX3VzZSI6ImFjY2VzcyIsInNjb3BlIjoiTGFtYmRhQXV0aG9yaXplclwvaW52b2tlIiwiYXV0aF90aW1lIjoxNzY1MTgyNTIxLCJpc3MiOiJodHRwczpcL1wvY29nbml0by1pZHAudXMtZWFzdC0xLmFtYXpvbmF3cy5jb21cL3VzLWVhc3QtMV9CY1hZbGhVdzkiLCJleHAiOjE3NjUyNjg5MjEsImlhdCI6MTc2NTE4MjUyMSwidmVyc2lvbiI6MiwianRpIjoiODhhNzIyOTItYjY1Zi00MTVhLWI5OTktNzYwYjZhZjA2ZjIzIiwiY2xpZW50X2lkIjoiNzFmdjZiYzI0bWtsNjh0ZDhpaWM1czljaDcifQ.dTxpfPQGDhe0G1b_UelsV5wGt_Qopy-Ml9Pd6_saSzJ_W5UvjWEby2Va9Os0QxGUBWUv2Be1sdopMP_Od-QxQO9Z1xdJnDiArRENQIBiGcMVAYsf6490Q7kP9VF7KZtJQH8IS6ch27qeoN17ZhMBtlTQcnL34dK_c-M-i20NjPS5eWo7mlecZILOMwY6f8HNI6JhuAUWySrzBZC0DWxKqOqu0eseFlTPzVULOsHt8Ycp7qFW-dr13JI-5uNWGSaqpGppr5DZHPGmwJxQS50An37DTaM5-bRDdBYhu4q-Kc4UyxO4716RoD6WtFJXhSNWfSdjTQfpL826yReJNImGLg"
+      //   ],
+      //   "disabled": false,
+      //   "autoApprove": [
+      //     "search-video-target___search_video",
+      //     "analyze-video-target___analyze_video",
+      //     "assemble-video-target___assemble_video"
+      //   ]
+      // }
+    }
+}

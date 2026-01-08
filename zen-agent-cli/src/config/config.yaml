@@ -1,0 +1,71 @@
+# Research Agent Configuration
+
+# Model Configuration
+model:
+  provider: "bedrock"  # bedrock, anthropic, openai
+  # model_id: "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+  # model_id: "us.anthropic.claude-sonnet-4-20250514-v1:0"
+  model_id: "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+  max_tokens: 64000
+  temperature: 0.7
+  
+  # Timeout configuration (uses botocore.config.Config)
+  timeout:
+    connect_timeout: 60    # 1 minute
+    read_timeout: 300      # 5 minutes
+  
+  # Fallback model configuration
+  fallback:
+    enabled: true
+    model_id: "us.anthropic.claude-sonnet-4-20250514-v1:0"
+    max_retries: 2
+
+# Agent Configuration
+agent:
+  max_steps: 100
+  system_prompt_path: "system_prompt.md"
+  
+# Context Optimization
+context:
+  max_tokens: 10000  # Trigger optimization threshold
+  optimizer_type: "summarization"  # "smart", "summarization", or "trimming"
+  token_estimation: "tiktoken"  # tiktoken or simple
+  
+  # Separate model for summarization (cost optimization)
+  summarization_model:
+    enabled: true
+    model_id: "us.anthropic.claude-haiku-4-5-20251001-v1:0"  # Cheaper model
+    max_tokens: 4096
+    temperature: 0.7
+
+# Tools Configuration
+tools:
+  search_mode: "vgrep"  # "vgrep" or "ripgrep" - use only one throughout execution
+  enable_file_tools: true
+  enable_bash: true
+  enable_web_search: true
+  enable_code_analysis: true
+  enable_subagents: true  # Enable dynamic sub-agent system
+  subagent_async_default: true  # If true, run_subagent uses async mode by default
+  enable_mcp: true
+  mcp_config_path: "mcp.json"
+  
+# Skills Configuration (Claude Skills integration)
+skills:
+  enabled: true
+  skills_dir: "./src/skills"
+  progressive_disclosure: true  # Load metadata only, fetch on-demand
+
+# Session Management
+session:
+  enabled: true
+  storage_backend: "file"  # file, redis, agentcore-memory
+  storage_path: "./workspace/.sessions"
+
+# Observability
+observability:
+  logging_enabled: true
+  log_level: "INFO"
+  metrics_enabled: true
+  traces_enabled: true
+  debug_context: false  # Show context optimization debug logs (token counts, summarization)

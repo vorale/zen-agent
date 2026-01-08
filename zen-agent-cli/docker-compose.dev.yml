@@ -1,0 +1,43 @@
+# Docker Compose for local development testing
+# Usage: docker compose -f docker-compose.dev.yml up -d
+
+services:
+  # Redis for hot session data cache
+  # 国内用户可使用阿里云镜像: registry.cn-hangzhou.aliyuncs.com/library/redis:7-alpine
+  redis:
+    image: redis:7-alpine
+    container_name: zen-agent-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # LocalStack for S3 emulation (free alternative to real S3)
+  # 注意: LocalStack 没有官方阿里云镜像，需要科学上网或手动导入
+  localstack:
+    image: localstack/localstack:latest
+    container_name: zen-agent-localstack
+    ports:
+      - "4566:4566"  # LocalStack Gateway
+    environment:
+      - SERVICES=s3
+      - DEBUG=0
+      - PERSISTENCE=1
+    volumes:
+      - localstack_data:/var/lib/localstack
+      - ./scripts/init-localstack.sh:/etc/localstack/init/ready.d/init-aws.sh
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4566/_localstack/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  redis_data:
+  localstack_data:
